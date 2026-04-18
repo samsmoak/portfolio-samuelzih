@@ -1,0 +1,805 @@
+================================================================================
+                    CRISISECHO — COMPLETE SYSTEM FLOW (v2)
+          Updated for GKE Kubernetes Deployment on Google Cloud Platform
+================================================================================
+
+OVERVIEW
+--------
+CrisisEcho is a real-time crisis detection platform that ingests social media
+and official data sources, processes them with AI/ML, identifies crisis events,
+and serves verified alerts to a Flutter mobile app.
+
+Architecture: Go HTTP API + Python AI Sidecar + MongoDB (3 databases) + Kafka + Redis
+Deployment:  Google Kubernetes Engine (GKE Autopilot) on GCP (us-east4)
+
+
+================================================================================
+1. HIGH-LEVEL DATA FLOW
+================================================================================
+
+  Raw Source Data (Reddit, USGS, GDACS, Bluesky, RSS, NASA FIRMS, Twitter)
+       │
+       ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  INGESTION WORKERS  (Python, sidecar/ingest/)                    │
+  │  Poll/stream APIs → produce to Kafka topics                      │
+  │  Topics: social_raw, official_alerts                             │
+  │  K8s: crisisecho-worker-ingestion Deployment (Celery, 4 workers) │
+  └──────────────────────┬───────────────────────────────────────────┘
+                         │
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  PREPROCESSOR  (Python, sidecar/preprocess.py)                   │
+  │  Consume Kafka → clean, dedup, geocode, embed,                   │
+  │  upload images → store SourcePosts + embeddings                  │
+  │  K8s: runs inside crisisecho-sidecar Deployment                  │
+  └──────────────────────┬───────────────────────────────────────────┘
+                         │
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  RETRIEVAL  (Python, sidecar/retrieval.py)                       │
+  │  Hybrid search: Atlas Vector Search + geo $near                  │
+  │  Runs every 60s or on volume spike                               │
+  │  K8s: runs inside crisisecho-sidecar Deployment                  │
+  └──────────────────────┬───────────────────────────────────────────┘
+                         │
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  LLM AGENT  (Python, sidecar/agent.py)                           │
+  │  3-step chain: Cluster → Severity → Alert                        │
+  │  + Image verification + Crisis verification                      │
+  │  K8s: crisisecho-worker-agent Deployment (Celery, 2 workers)     │
+  └──────────────────────┬───────────────────────────────────────────┘
+                         │
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  PERSISTENCE  (MongoDB)                                          │
+  │  Cluster → UnifiedPost → Crisis → Alert                          │
+  │  + Redis publish to alerts:live channel                          │
+  └──────────────────────┬───────────────────────────────────────────┘
+                         │
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  GO API  (internal/server/routes.go)                              │
+  │  Serves REST endpoints to Flutter frontend                       │
+  │  GET /api/crises/near — primary map data source                  │
+  │  K8s: crisisecho-api Deployment + LoadBalancer Service           │
+  └──────────────────────────────────────────────────────────────────┘
+
+
+================================================================================
+2. INGESTION LAYER
+================================================================================
+
+Location:  sidecar/ingest/
+Registry:  sidecar/ingest/__init__.py
+
+Workers are registered in WORKER_REGISTRY and filtered by the DISABLED_SOURCES
+environment variable (comma-separated). Each worker inherits KafkaWorker base
+class and implements a stream() generator.
+
+Active Sources:
+  Social (topic: social_raw):
+    - RedditWorker     — PRAW streaming from crisis-related subreddits
+    - BlueskyWorker    — AT Protocol firehose with keyword filtering
+    - TwitterWorker    — twscrape polling with crisis search queries
+    - RSSWorker        — RSS/Atom feed polling from news sources
+
+  Official (topic: official_alerts):
+    - USGSWorker       — USGS earthquake feed (magnitude >= 2.5)
+    - GDACSWorker      — Global Disaster Alert and Coordination System
+    - ReliefWebWorker  — UN OCHA ReliefWeb API
+    - NASAFirmsWorker  — NASA FIRMS active fire data
+
+Worker Base Class (kafka_worker_base.py):
+  - stream() → yields payload dicts (post_id, text, user, url, image_urls, lat/lng)
+  - _build_envelope() → wraps payload in KafkaMessage with topic, source, timestamp
+  - User hashing: SHA-256 before Kafka serialization (privacy)
+  - Retry logic: exponential backoff (1s → 60s max, 5 attempts)
+  - Kafka producer: SSL/TLS via KAFKA_SSL_CA_FILE, KAFKA_SSL_CERT_FILE, KAFKA_SSL_KEY_FILE
+
+Kafka Topics:
+  - social_raw       — all social media posts
+  - official_alerts   — all official/government data sources
+  - news_feed         — RSS/news items
+
+
+================================================================================
+3. PREPROCESSING
+================================================================================
+
+Location:  sidecar/preprocess.py
+Entry:     Preprocessor().run() — launched as daemon thread from pipeline.py
+
+Consumes both social_raw and official_alerts Kafka topics.
+
+8-Step Pipeline Per Message:
+
+  Step 1 — CLEAN TEXT (_clean_text)
+    Remove URLs, Unicode emojis, normalize whitespace.
+    Optional spaCy tokenization if model is loaded.
+
+  Step 2 — GEOCODE (_geocode)
+    If payload contains lat/lng → location_source="gps", confidence=1.0
+    Otherwise → location_source="unresolved", confidence=0.0
+
+  Step 3 — DEDUPLICATION (_is_duplicate)
+    MinHash LSH with Jaccard threshold 0.85 (128 permutations).
+    5-minute sliding window. Drops near-duplicate posts.
+
+  Step 4 — RELEVANCE FILTER (_is_relevant)
+    Skipped for official sources (USGS, GDACS, ReliefWeb, NASA FIRMS).
+    DistilBERT cross-encoder classifies text as crisis/emergency/disaster.
+    Threshold: 0.6. Posts below are dropped.
+
+  Step 5 — TEXT EMBEDDING (_embed_text)
+    Google Gemini (text-embedding-004 model) → 768-dimensional vector.
+    Direct REST API call to generativelanguage.googleapis.com.
+    Returns empty list if VOYAGE_API_KEY not set.
+
+  Step 6 — IMAGE EMBEDDING (_embed_images)
+    Downloads up to 4 images per post.
+    CLIP ViT-B-32 via open_clip → 512-dimensional normalized vector per image.
+    Returns empty list if CLIP model unavailable.
+
+  Step 7 — S3 IMAGE UPLOAD (_upload_images)
+    Uploads images to S3 bucket (auragouploader).
+    Key format: images/{source}/{post_id}_{i}.{ext}
+    Falls back to original URL if S3 upload fails.
+
+  Step 8 — SAVE TO MONGODB (_save)
+    A. SourcePost → per-source collection:
+       reddit → reddit_posts, usgs → usgs_alerts, etc.
+       Fields: source, post_id, text, cleaned_text, user, timestamp, url,
+               image_urls, location (GeoJSON Point), location_confidence,
+               location_source, is_relevant, crisis_type, text_embedding_id,
+               image_embedding_ids
+
+    B. Text embedding doc → source_post_embeddings (vector DB):
+       Fields: post_id, source, vector (768-dim), vector_type="text",
+               location (GeoJSON), timestamp, crisis_type
+
+    C. Image embedding docs → source_post_embeddings (vector DB):
+       One document per image.
+       Fields: post_id, source, vector (512-dim), vector_type="image",
+               location (GeoJSON), timestamp, crisis_type, image_index
+
+Per-Source Collection Mapping:
+  reddit      → reddit_posts
+  bluesky     → bluesky_posts
+  twitter     → twitter_posts
+  rss         → rss_posts
+  usgs        → usgs_alerts
+  gdacs       → gdacs_alerts
+  reliefweb   → reliefweb_alerts
+  nasa_firms  → nasa_firms_alerts
+
+
+================================================================================
+4. RETRIEVAL (HYBRID SEARCH)
+================================================================================
+
+Location:  sidecar/retrieval.py
+Class:     HybridRetriever
+Triggered: Every 60s by APScheduler, or immediately on volume spike
+
+HybridRetriever.retrieve(lat, lng, trigger_time) runs 4 sub-queries:
+
+  Q1 — ATLAS VECTOR SEARCH (_query_vector)
+    Collection: source_post_embeddings (vector DB)
+    Index: text_vector_index
+    Filter: vector_type="text"
+    Generates a trigger embedding via Gemini text-embedding-004 for the location text.
+    Returns top 50 semantically similar posts within bounding box.
+
+  Q2 — GEO $near SEARCH (_query_geo_all)
+    Queries ALL per-source collections with MongoDB $near.
+    Radius: 50 km (SEARCH_RADIUS_M = 50,000 meters)
+    Time window: 2 hours (LOOKBACK_S = 7,200 seconds)
+    Merges results across all collections (limit 200 total).
+
+  Q3 — OFFICIAL SIGNALS (_query_official)
+    Queries only official collections (usgs_alerts, gdacs_alerts,
+    reliefweb_alerts, nasa_firms_alerts) separately.
+    Same geo/time filters. Used as boolean "official corroboration" signal.
+
+  Q4 — LOCATION ENRICHMENT (_enrich_locations)
+    For posts with location_source="unresolved":
+    - Check location_cache (text hash → cached coordinates)
+    - Check geo_priors ($near on known locations)
+    Provides estimated coordinates for unresolved posts.
+
+Merge & Rank (_merge_and_rank):
+  Composite score = vector_score * 0.5 + recency * 0.3 + authority * 0.2
+
+  Source Authority Weights:
+    usgs, gdacs, reliefweb, nasa_firms:  1.0
+    reddit:                               0.7
+    bluesky, twitter:                     0.6
+    rss:                                  0.5
+
+Output: RetrievalResult(posts=[], official_context=[], enriched_locations={})
+
+
+================================================================================
+5. LLM CRISIS AGENT
+================================================================================
+
+Location:  sidecar/agent.py
+Class:     CrisisAgent
+LLM:       Google Gemini 2.0 Flash (primary) / Ollama Llama3 (fallback)
+Framework: LangChain LCEL chains
+
+CrisisAgent.run(retrieval_result, lat, lng) executes the following pipeline:
+
+  ┌─────────────────────────────────────────────────────┐
+  │  STEP 1: CLUSTER CHAIN                               │
+  │  Input: up to 50 retrieved posts + location          │
+  │  LLM identifies distinct real-world events           │
+  │  Output: JSON array of clusters with:                │
+  │    event_type, location_description, estimated_time, │
+  │    contributing_post_ids[], confidence_score          │
+  │                                                       │
+  │  GATE: confidence_score < 0.6 → skip cluster         │
+  └──────────────────────┬──────────────────────────────┘
+                         │
+                         ▼
+  ┌─────────────────────────────────────────────────────┐
+  │  STEP 2: SEVERITY CHAIN                              │
+  │  Input: cluster posts, event type, contributor count │
+  │  LLM rates severity 1-5:                             │
+  │    1 = unconfirmed minor                             │
+  │    2 = possible minor                                │
+  │    3 = confirmed moderate                            │
+  │    4 = confirmed major                               │
+  │    5 = confirmed mass casualty / critical infra      │
+  │  Output: {severity_score, rationale}                 │
+  │                                                       │
+  │  GATE: severity < 3 → skip cluster                   │
+  └──────────────────────┬──────────────────────────────┘
+                         │
+                         ▼
+  ┌─────────────────────────────────────────────────────┐
+  │  IMAGE VERIFICATION (image_verifier.py)              │
+  │  CLIP vector search on source_post_embeddings        │
+  │  (vector_type="image") for visual similarity.        │
+  │  Threshold: 0.85 cosine similarity.                  │
+  │  Corroborated if 2+ distinct posts share similar     │
+  │  images — strong signal of real event.               │
+  └──────────────────────┬──────────────────────────────┘
+                         │
+                         ▼
+  ┌─────────────────────────────────────────────────────┐
+  │  CRISIS VERIFICATION (crisis_verifier.py)            │
+  │  Three additive evidence paths:                      │
+  │                                                       │
+  │  Path A: >= 2 distinct sources AND >= 3 users        │
+  │          → confidence += 0.5                         │
+  │  Path B: official source corroboration               │
+  │          → confidence += 0.4                         │
+  │  Path C: image corroborated AND >= 2 users           │
+  │          → confidence += 0.2                         │
+  │                                                       │
+  │  Confidence capped at 1.0                            │
+  │                                                       │
+  │  GATE: not verified → skip cluster entirely          │
+  └──────────────────────┬──────────────────────────────┘
+                         │
+                         ▼
+  ┌─────────────────────────────────────────────────────┐
+  │  STEP 3: ALERT CHAIN                                 │
+  │  LLM writes 2-3 sentence public alert.               │
+  │  Factual, calm, actionable. No usernames.            │
+  └──────────────────────┬──────────────────────────────┘
+                         │
+                         ▼
+  ┌─────────────────────────────────────────────────────┐
+  │  PERSISTENCE (MongoDB writes)                        │
+  │                                                       │
+  │  1. Cluster     → clusters collection                │
+  │  2. UnifiedPost → unified_posts collection           │
+  │  3. Crisis      → crises collection                  │
+  │  4. Alert       → alerts collection                  │
+  │  5. Redis       → publish to alerts:live channel     │
+  └─────────────────────────────────────────────────────┘
+
+Centroid Calculation Rule:
+  Uses ONLY SourcePosts where location_source="gps" AND location_confidence=1.0.
+  Falls back to trigger coordinates if no GPS posts are available.
+
+
+================================================================================
+6. ENTITY HIERARCHY
+================================================================================
+
+  SourcePost  (normalised raw post — per-source collections)
+       │
+       │  grouped by LLM clustering
+       ▼
+  Cluster     (internal grouping — backend only, never shown on map)
+       │
+       │  LLM synthesises summary
+       ▼
+  UnifiedPost (LLM-generated synthesis — what the cluster describes)
+       │
+       │  ONLY if verified == true
+       ▼
+  Crisis      (confirmed event — populates the map)
+       │
+       │  LLM writes alert text
+       ▼
+  Alert       (push notification to subscribed users via Redis)
+
+
+================================================================================
+7. GO API LAYER
+================================================================================
+
+Location:  internal/server/routes.go
+Framework: Go Fiber v2
+
+The Go API serves REST endpoints to the Flutter mobile frontend.
+It does NOT run the AI pipeline — that is entirely in the Python sidecar.
+
+Key Endpoints:
+
+  Crises (primary map data):
+    GET  /api/crises/near?lat=&lng=&radius=   — map dots (main endpoint)
+    GET  /api/crises/verified                  — only confirmed crises
+    GET  /api/crises/search?event_type=&severity=
+    GET  /api/crises
+
+  Unified Posts (drill-down):
+    GET  /api/unified-posts/:id               — tap a crisis dot for details
+    GET  /api/unified-posts/near
+
+  Source Posts (raw data):
+    GET  /api/source-posts                    — all source posts
+    GET  /api/source-posts/nearby             — near a location
+
+  Alerts:
+    GET  /api/alerts                          — all alerts
+    GET  /api/alerts/recent                   — recent alerts
+
+  Subscriptions:
+    POST /api/subscribe                       — subscribe to location alerts
+    GET  /api/subscribe                       — get subscriptions
+
+  Query (natural language):
+    POST /api/query                           — forwards to Python sidecar
+
+  Analytics:
+    GET  /api/analytics/*                     — dashboard data
+
+  Health:
+    GET  /health                              — pings MongoDB + Redis
+
+Domain Pattern (for each entity):
+  model/      — struct definitions + BSON/JSON tags
+  repository/ — MongoDB CRUD operations
+  service/    — business logic interface + implementation
+  controller/ — Fiber HTTP handlers + route registration
+
+
+================================================================================
+8. VOLUME SPIKE DETECTION
+================================================================================
+
+Location:  sidecar/pipeline.py, class _SpikeTracker
+
+Monitors MongoDB for sudden post surges that indicate a breaking crisis.
+
+Parameters:
+  SPIKE_WINDOW_S  = 30 seconds
+  SPIKE_THRESHOLD = 50 posts
+  SPIKE_GRID_DEG  = 0.5 degrees (~55 km grid cells)
+
+How it works:
+  1. Runs as part of the 60-second scheduled job.
+  2. Aggregation pipeline groups posts by grid cell (lat/lng buckets).
+  3. If any cell exceeds 50 posts in 30 seconds → immediate pipeline trigger.
+  4. Grid cell is marked as "triggered" to prevent re-firing within same minute.
+  5. The spike coordinates are used as the pipeline's lat/lng input.
+
+
+================================================================================
+9. DATABASES
+================================================================================
+
+Three MongoDB databases:
+
+  A. crisisecho (main DB — MONGO_URI):
+     - reddit_posts, bluesky_posts, twitter_posts, rss_posts
+     - usgs_alerts, gdacs_alerts, reliefweb_alerts, nasa_firms_alerts
+     - clusters
+     - unified_posts
+     - crises
+     - alerts
+     - subscriptions
+     - users
+
+  B. crisisecho_vector (vector DB — MONGO_VECTOR_URI):
+     - source_post_embeddings
+       Fields: post_id, source, vector, vector_type ("text"/"image"),
+               location (GeoJSON), timestamp, crisis_type, image_index
+       Indexes: text_vector_index (768-dim), image_vector_index (512-dim)
+
+  C. crisisecho_location (location DB — MONGO_LOCATION_URI):
+     - location_cache   — text hash → geocoded coordinates
+     - geo_priors       — known geographic reference points
+     - place_index      — place name lookups
+
+Redis:
+  - Channel: alerts:live — real-time alert broadcast to WebSocket clients
+
+
+================================================================================
+10. GKE KUBERNETES ORCHESTRATION
+================================================================================
+
+Cloud Provider:  Google Cloud Platform (GCP)
+GCP Project:     aurago
+Region:          us-east4
+Cluster:         autopilot-cluster-1-crisisecho (GKE Autopilot)
+Registry:        us-east4-docker.pkg.dev/aurago/crisisecho/
+Manifests:       kubernetes/
+
+GKE Autopilot manages node provisioning, scaling, and security patching
+automatically. The cluster runs four Deployments and two Services.
+
+──────────────────────────────────────────────────────────────────────────────
+10a. DEPLOYMENTS (4 pods)
+──────────────────────────────────────────────────────────────────────────────
+
+  ┌──────────────────────────────────────────────────────────────────────┐
+  │  crisisecho-api  (Go HTTP API)                                       │
+  │                                                                       │
+  │  Image:    crisisecho-api:latest                                     │
+  │  Replicas: 1                                                         │
+  │  Port:     8080                                                      │
+  │  Resources:                                                          │
+  │    Requests: 250m CPU, 256Mi memory                                  │
+  │    Limits:   1000m CPU, 512Mi memory                                 │
+  │  Probes:                                                             │
+  │    Liveness:  GET /health :8080 (every 15s, 3 failures)              │
+  │    Readiness: GET /health :8080 (every 10s)                          │
+  │  Volumes:                                                            │
+  │    /app/certs    ← crisisecho-certs Secret (Kafka/Redis TLS)         │
+  │    /app/config   ← crisisecho-firebase Secret (Firebase admin JSON)  │
+  │  Env: crisisecho-config ConfigMap + crisisecho-secrets Secret        │
+  └──────────────────────────────────────────────────────────────────────┘
+
+  ┌──────────────────────────────────────────────────────────────────────┐
+  │  crisisecho-sidecar  (Python AI Sidecar)                             │
+  │                                                                       │
+  │  Image:    crisisecho-sidecar:latest                                 │
+  │  Replicas: 1                                                         │
+  │  Port:     8081                                                      │
+  │  Resources:                                                          │
+  │    Requests: 500m CPU, 512Mi memory                                  │
+  │    Limits:   2000m CPU, 2Gi memory                                   │
+  │  Probes:                                                             │
+  │    Startup:   GET /health :8081 (every 10s, up to 30 failures = 5m)  │
+  │    Liveness:  GET /health :8081 (every 30s, 5 failures)              │
+  │    Readiness: GET /health :8081 (every 10s)                          │
+  │  Volumes:                                                            │
+  │    /app/certs  ← crisisecho-certs Secret (Kafka/Redis TLS)           │
+  │  Env: crisisecho-config ConfigMap + crisisecho-secrets Secret        │
+  │                                                                       │
+  │  Note: Has a startup probe with 5-minute grace period because        │
+  │  the sidecar loads ML models (DistilBERT, SigLIP) at boot.          │
+  └──────────────────────────────────────────────────────────────────────┘
+
+  ┌──────────────────────────────────────────────────────────────────────┐
+  │  crisisecho-worker-ingestion  (Celery Ingestion Workers)             │
+  │                                                                       │
+  │  Image:    crisisecho-sidecar:latest  (same image, different CMD)    │
+  │  Replicas: 1                                                         │
+  │  Command:  celery -A celery_app worker -Q ingestion --concurrency=4  │
+  │  Resources:                                                          │
+  │    Requests: 500m CPU, 512Mi memory                                  │
+  │    Limits:   2000m CPU, 2Gi memory                                   │
+  │  Volumes:                                                            │
+  │    /app/certs  ← crisisecho-certs Secret (Kafka/Redis TLS)           │
+  │  Env: crisisecho-config ConfigMap + crisisecho-secrets Secret        │
+  │                                                                       │
+  │  Note: No HTTP probes — headless Celery worker.                      │
+  │  Runs ingestion tasks on the "ingestion" queue with 4 concurrent     │
+  │  workers (one per active data source).                               │
+  └──────────────────────────────────────────────────────────────────────┘
+
+  ┌──────────────────────────────────────────────────────────────────────┐
+  │  crisisecho-worker-agent  (Celery Agent Workers)                     │
+  │                                                                       │
+  │  Image:    crisisecho-sidecar:latest  (same image, different CMD)    │
+  │  Replicas: 1                                                         │
+  │  Command:  celery -A celery_app worker -Q agent --concurrency=2      │
+  │  Resources:                                                          │
+  │    Requests: 250m CPU, 256Mi memory                                  │
+  │    Limits:   1000m CPU, 1Gi memory                                   │
+  │  Volumes:                                                            │
+  │    /app/certs  ← crisisecho-certs Secret (Kafka/Redis TLS)           │
+  │  Env: crisisecho-config ConfigMap + crisisecho-secrets Secret        │
+  │                                                                       │
+  │  Note: No HTTP probes — headless Celery worker.                      │
+  │  Runs LLM agent tasks on the "agent" queue with 2 concurrent        │
+  │  workers (lower concurrency because LLM calls are rate-limited).    │
+  └──────────────────────────────────────────────────────────────────────┘
+
+──────────────────────────────────────────────────────────────────────────────
+10b. SERVICES (2)
+──────────────────────────────────────────────────────────────────────────────
+
+  crisisecho-api  (LoadBalancer):
+    Type: LoadBalancer  — external traffic from Flutter app + public internet
+    Ports:
+      80   → 8080  (standard HTTP)
+      8080 → 8080  (direct)
+    Selector: app.kubernetes.io/name=crisisecho-api
+
+  crisisecho-sidecar  (ClusterIP):
+    Type: ClusterIP  — internal only, reachable within the cluster
+    Ports:
+      8081 → 8081
+    Selector: app.kubernetes.io/name=crisisecho-sidecar
+    Used by Go API via PYTHON_SIDECAR_URL=http://crisisecho-sidecar:8081
+
+  Note: Worker deployments have no Service — they are headless Celery
+  workers that pull tasks from Redis queues, not HTTP servers.
+
+──────────────────────────────────────────────────────────────────────────────
+10c. CONFIGURATION (ConfigMap + Secrets)
+──────────────────────────────────────────────────────────────────────────────
+
+  ConfigMap: crisisecho-config  (kubernetes/configmap.yaml)
+    Non-sensitive environment variables shared by all pods:
+    - PORT, APP_ENV (production)
+    - MongoDB database names (crisisecho, crisisecho_vector, crisisecho_location)
+    - Kafka broker address + cert paths (/app/certs/)
+    - Redis TLS cert path
+    - Inter-service URLs (PYTHON_SIDECAR_URL, GO_API_BASE)
+    - Default coordinates (DEFAULT_LAT=40.7128, DEFAULT_LNG=-74.0060)
+    - DISABLED_SOURCES list
+    - AWS S3 bucket/region
+    - APNs VoIP config
+    - SOS thresholds
+
+  Secret: crisisecho-secrets  (created from .env.prod)
+    Sensitive credentials:
+    - MongoDB URIs (MONGO_URI, MONGO_VECTOR_URI, MONGO_LOCATION_URI)
+    - Redis URL
+    - JWT_SECRET, SOS_ENCRYPTION_KEY
+    - FIREBASE_ADMIN_CREDENTIALS (inline JSON)
+    - AI keys: GOOGLE_API_KEY, GROQ_API_KEY, VERTEX_API_KEY, VOYAGE_API_KEY
+    - AWS S3 keys
+    - Ingestion API keys (Reddit, Twitter, Bluesky, NASA FIRMS)
+    - Stripe keys
+    - APNs VOIP_CERT_PASSWORD
+
+  Secret: crisisecho-certs  (created from cert files)
+    TLS certificates mounted at /app/certs/:
+    - ca.pem           — Kafka + Redis CA certificate
+    - service.cert     — Kafka client certificate
+    - service.key      — Kafka client private key
+    - Certificates.p12 — APNs VoIP push certificate
+
+  Secret: crisisecho-firebase  (created from JSON file)
+    Firebase admin credentials mounted at /app/config/:
+    - firebase-admin.json  — used by Go API for Firebase Auth
+
+──────────────────────────────────────────────────────────────────────────────
+10d. INTER-SERVICE COMMUNICATION
+──────────────────────────────────────────────────────────────────────────────
+
+  ┌─────────────┐  HTTP :8081  ┌───────────────────┐
+  │ Go API      │ ──────────── │ Python Sidecar     │
+  │ (api pod)   │  ClusterIP   │ (sidecar pod)      │
+  └──────┬──────┘              └───────────────────┘
+         │                              │
+         │ LoadBalancer :80             │ Redis (Celery broker)
+         │                              │
+  ┌──────┴──────┐              ┌───────┴───────────┐
+  │ Flutter App │              │ Celery Workers     │
+  │ (external)  │              │ (ingestion + agent)│
+  └─────────────┘              └───────────────────┘
+
+  - Go API → Sidecar:  HTTP via PYTHON_SIDECAR_URL (ClusterIP DNS)
+  - Sidecar → Workers: Celery task dispatch via Redis queue
+  - Go API → External: LoadBalancer exposes port 80 to Flutter app
+  - All pods → MongoDB/Kafka/Redis: external managed services (Aiven, Atlas)
+
+
+================================================================================
+11. CI/CD — GOOGLE CLOUD BUILD
+================================================================================
+
+Location:  cloudbuild.yaml
+Trigger:   Every push to main branch
+Machine:   E2_HIGHCPU_8
+
+8-Step Pipeline:
+
+  Step 1 — BUILD Go API image
+    docker build -f Dockerfile → crisisecho-api:$SHORT_SHA + :latest
+
+  Step 2 — BUILD Python sidecar image  (parallel with Step 1)
+    docker build -f sidecar/Dockerfile → crisisecho-sidecar:$SHORT_SHA + :latest
+
+  Step 3 — PUSH Go API image to Artifact Registry
+    us-east4-docker.pkg.dev/aurago/crisisecho/crisisecho-api
+
+  Step 4 — PUSH Python sidecar image to Artifact Registry  (parallel with Step 3)
+    us-east4-docker.pkg.dev/aurago/crisisecho/crisisecho-sidecar
+
+  Step 5 — DEPLOY Go API to GKE
+    kubectl set image deployment/crisisecho-api api=...api:$SHORT_SHA
+
+  Step 6 — DEPLOY Python sidecar to GKE
+    kubectl set image deployment/crisisecho-sidecar sidecar=...sidecar:$SHORT_SHA
+
+  Step 7 — DEPLOY ingestion worker to GKE
+    kubectl set image deployment/crisisecho-worker-ingestion
+      worker-ingestion=...sidecar:$SHORT_SHA
+
+  Step 8 — DEPLOY agent worker to GKE
+    kubectl set image deployment/crisisecho-worker-agent
+      worker-agent=...sidecar:$SHORT_SHA
+
+Deployment Strategy:
+  - Rolling update via kubectl set image (Kubernetes default strategy)
+  - Each deployment tagged with the commit SHA ($SHORT_SHA) for traceability
+  - :latest tag also pushed for convenience (not used in deployments)
+  - Steps 1+2 run in parallel, Steps 3+4 run in parallel
+  - Steps 5-8 each wait only on their respective push step
+
+Image Registry:
+  us-east4-docker.pkg.dev/aurago/crisisecho/
+    ├── crisisecho-api:$SHORT_SHA
+    ├── crisisecho-api:latest
+    ├── crisisecho-sidecar:$SHORT_SHA
+    └── crisisecho-sidecar:latest
+
+
+================================================================================
+12. CONTAINER IMAGES (DOCKERFILES)
+================================================================================
+
+Two production Dockerfiles (+ dev variants for local development):
+
+──────────────────────────────────────────────────────────────────────────────
+12a. Go API  (Dockerfile)
+──────────────────────────────────────────────────────────────────────────────
+
+  Stage 1 — Builder (golang:1.25-alpine):
+    - Downloads Go modules (cached layer)
+    - Builds static binary: CGO_ENABLED=0, -ldflags '-s -w', -tags netgo
+    - Output: /build/crisisecho
+
+  Stage 2 — Runtime (debian:bookworm-slim):
+    - Installs ca-certificates + curl (for health check probes)
+    - Copies binary from builder stage
+    - Runs as non-root user (appuser)
+    - Exposes port 8080
+    - CMD: /app/crisisecho
+
+  Cert/config files are NOT baked into the image — they are mounted at
+  runtime via Kubernetes Secret volumes at /app/certs/ and /app/config/.
+
+──────────────────────────────────────────────────────────────────────────────
+12b. Python Sidecar  (sidecar/Dockerfile)
+──────────────────────────────────────────────────────────────────────────────
+
+  Single-stage build (python:3.12-slim):
+    - Installs system deps: libopenblas-dev, ca-certificates, curl
+    - Installs Python dependencies via pip:
+        LangChain, Gemini, Groq, sentence-transformers, kafka-python,
+        pymongo, motor, transformers, torch, spacy, datasketch, boto3,
+        apscheduler, fastapi, uvicorn, praw, atproto, feedparser,
+        redis, celery[redis], grpcio, grpcio-tools, geopy, pillow
+    - Downloads spaCy English model (en_core_web_sm)
+    - Pre-warms ML models to avoid cold-start latency:
+        DistilBERT (nli-distilroberta-base) — relevance classification
+        SigLIP (siglip-base-patch16-224)    — image embeddings
+    - Copies sidecar/ source code
+    - Generates gRPC stubs from proto/crisisecho.proto
+    - Runs as non-root user (appuser)
+    - Exposes ports 8081 (HTTP/FastAPI) + 8082 (gRPC)
+    - CMD: python orchestrator.py
+
+  Cert files are NOT baked into the image — mounted via Kubernetes Secret
+  volume at /app/certs/.
+
+
+================================================================================
+13. ENVIRONMENT VARIABLES
+================================================================================
+
+  Kafka:
+    KAFKA_BROKERS, KAFKA_SSL_CA_FILE, KAFKA_SSL_CERT_FILE, KAFKA_SSL_KEY_FILE
+
+  MongoDB:
+    MONGO_URI, MONGO_VECTOR_URI, MONGO_LOCATION_URI
+    MONGO_DB_DATABASE, MONGO_VECTOR_DB_DATABASE, MONGO_LOCATION_DB_DATABASE
+
+  AWS S3:
+    AWS_S3_BUCKET, AWS_S3_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+
+  AI/ML:
+    GOOGLE_API_KEY (Gemini 2.0 Flash)
+    GOOGLE_API_KEY (Gemini LLM + text embeddings)
+
+  Redis:
+    REDIS_URL
+
+  Pipeline:
+    DEFAULT_LAT, DEFAULT_LNG (default trigger coordinates)
+    DISABLED_SOURCES (comma-separated list of sources to skip)
+
+  Workers:
+    NASA_FIRMS_MAP_KEY
+    TWITTER_ACCOUNTS, TWITTER_POLL_INTERVAL
+    REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET, REDDIT_USER_AGENT
+
+  Kubernetes-Specific:
+    APP_ENV=production
+    PYTHON_SIDECAR_URL=http://crisisecho-sidecar:8081
+    GO_API_BASE=http://crisisecho-api:8080
+    REDIS_SSL_CA_CERTS=/app/certs/ca.pem
+
+
+================================================================================
+14. KEY USER FLOWS
+================================================================================
+
+  A. Map Display (Flutter → GKE LoadBalancer → Go API → MongoDB):
+     1. App sends GET /api/crises/near?lat=40&lng=-74&radius=50
+     2. Request hits GKE LoadBalancer (port 80) → crisisecho-api pod (port 8080)
+     3. Go controller queries crises collection with $near + 2dsphere index
+     4. Returns array of Crisis objects (only confirmed=true)
+     5. App renders crisis dots on map
+
+  B. Crisis Drill-Down (user taps a dot):
+     1. App sends GET /api/unified-posts/{unified_post_id}
+     2. Returns UnifiedPost with event_type, summary, severity, sources
+     3. App can also fetch GET /api/source-posts/nearby for raw posts
+
+  C. Natural Language Query:
+     1. App sends POST /api/query with {text: "earthquakes near SF", lat, lng}
+     2. Go API forwards to Python sidecar via ClusterIP (POST /internal/query)
+     3. Agent runs digest LLM chain on active clusters
+     4. Returns {digest: "...", clusters: [...]}
+
+  D. Real-Time Alerts (WebSocket via Redis):
+     1. Agent publishes alert JSON to Redis channel "alerts:live"
+     2. Go API (or separate WS server) relays to subscribed mobile clients
+     3. Push notification sent to users subscribed to affected location
+
+
+================================================================================
+15. KUBERNETES MANIFEST REFERENCE
+================================================================================
+
+  kubernetes/
+    ├── configmap.yaml                  — shared non-secret env vars
+    ├── secrets-template.yaml           — template for 3 Secrets (do NOT commit values)
+    ├── api-deployment.yaml             — Go API Deployment (1 replica)
+    ├── api-service.yaml                — Go API LoadBalancer Service
+    ├── sidecar-deployment.yaml         — Python sidecar Deployment (1 replica)
+    ├── sidecar-service.yaml            — Python sidecar ClusterIP Service
+    ├── worker-ingestion-deployment.yaml — Celery ingestion worker Deployment
+    └── worker-agent-deployment.yaml    — Celery agent worker Deployment
+
+  Secret creation commands (run once per cluster):
+    kubectl create secret generic crisisecho-secrets --from-env-file=.env.prod
+    kubectl create secret generic crisisecho-certs \
+      --from-file=ca.pem=certs/ca.pem \
+      --from-file=service.cert=certs/service.cert \
+      --from-file=service.key=certs/service.key \
+      --from-file=Certificates.p12=certs/Certificates.p12
+    kubectl create secret generic crisisecho-firebase \
+      --from-file=firebase-admin.json=config/firebase-admin.json
+
+
+================================================================================
+END OF DOCUMENT
+================================================================================

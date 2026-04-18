@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" width="800" height="500" role="img" aria-label="PostgreSQL to OpenSearch CDC pipeline diagram">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F0F0F"/>
+      <stop offset="100%" stop-color="#1A1A1A"/>
+    </linearGradient>
+    <linearGradient id="purpleFlow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7C3AED" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#7C3AED" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#7C3AED" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop offset="0%" stop-color="#7C3AED" stop-opacity="0.4"/>
+      <stop offset="100%" stop-color="#7C3AED" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="softGlow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="800" height="500" fill="url(#bg)"/>
+
+  <!-- ambient glows -->
+  <circle cx="120" cy="250" r="160" fill="url(#glow)"/>
+  <circle cx="680" cy="250" r="160" fill="url(#glow)"/>
+
+  <!-- grid -->
+  <g opacity="0.06" stroke="#7C3AED" stroke-width="1">
+    <line x1="0" y1="100" x2="800" y2="100"/>
+    <line x1="0" y1="200" x2="800" y2="200"/>
+    <line x1="0" y1="300" x2="800" y2="300"/>
+    <line x1="0" y1="400" x2="800" y2="400"/>
+    <line x1="200" y1="0" x2="200" y2="500"/>
+    <line x1="400" y1="0" x2="400" y2="500"/>
+    <line x1="600" y1="0" x2="600" y2="500"/>
+  </g>
+
+  <!-- flow line -->
+  <line x1="180" y1="250" x2="620" y2="250" stroke="#2A2A2A" stroke-width="2" stroke-dasharray="4 6"/>
+  <line x1="180" y1="250" x2="620" y2="250" stroke="url(#purpleFlow)" stroke-width="2.5">
+    <animate attributeName="x1" values="180;620" dur="3s" repeatCount="indefinite"/>
+    <animate attributeName="x2" values="180;620;620" keyTimes="0;0.5;1" dur="3s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0;1;0" dur="3s" repeatCount="indefinite"/>
+  </line>
+
+  <!-- node: postgres -->
+  <g filter="url(#softGlow)">
+    <rect x="60" y="190" width="160" height="120" rx="14" fill="#1A1A1A" stroke="#7C3AED" stroke-width="1.5"/>
+    <text x="140" y="232" text-anchor="middle" font-family="Syne, ui-sans-serif" font-size="16" font-weight="700" fill="#FFFFFF">PostgreSQL</text>
+    <text x="140" y="258" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#888888">200K products</text>
+    <text x="140" y="278" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#C4B5FD">WAL → CDC</text>
+  </g>
+
+  <!-- node: kafka -->
+  <g filter="url(#softGlow)">
+    <rect x="320" y="190" width="160" height="120" rx="14" fill="#1A1A1A" stroke="#7C3AED" stroke-width="1.5"/>
+    <text x="400" y="232" text-anchor="middle" font-family="Syne, ui-sans-serif" font-size="16" font-weight="700" fill="#FFFFFF">Kafka + Debezium</text>
+    <text x="400" y="258" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#888888">durable streaming</text>
+    <text x="400" y="278" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#C4B5FD">exactly-once</text>
+  </g>
+
+  <!-- node: opensearch -->
+  <g filter="url(#softGlow)">
+    <rect x="580" y="190" width="160" height="120" rx="14" fill="#1A1A1A" stroke="#7C3AED" stroke-width="1.5"/>
+    <text x="660" y="232" text-anchor="middle" font-family="Syne, ui-sans-serif" font-size="16" font-weight="700" fill="#FFFFFF">OpenSearch</text>
+    <text x="660" y="258" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#888888">BM25 + boosts</text>
+    <text x="660" y="278" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#C4B5FD">P95 → 150ms</text>
+  </g>
+
+  <!-- title -->
+  <text x="400" y="60" text-anchor="middle" font-family="Syne, ui-sans-serif" font-size="22" font-weight="800" fill="#FFFFFF">Search Migration Pipeline</text>
+  <text x="400" y="84" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#888888" letter-spacing="3">ZERO-DOWNTIME · CDC · INVERTED INDEX</text>
+
+  <!-- bottom metrics -->
+  <text x="140" y="400" text-anchor="middle" font-family="Syne, ui-sans-serif" font-size="28" font-weight="700" fill="#7C3AED">−92%</text>
+  <text x="140" y="425" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#888888" letter-spacing="2">P95 LATENCY</text>
+
+  <text x="400" y="400" text-anchor="middle" font-family="Syne, ui-sans-serif" font-size="28" font-weight="700" fill="#7C3AED">+18%</text>
+  <text x="400" y="425" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#888888" letter-spacing="2">CONVERSION</text>
+
+  <text x="660" y="400" text-anchor="middle" font-family="Syne, ui-sans-serif" font-size="28" font-weight="700" fill="#7C3AED">0</text>
+  <text x="660" y="425" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#888888" letter-spacing="2">DATA LOSS</text>
+</svg>

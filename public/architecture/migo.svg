@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" width="800" height="500" role="img" aria-label="Migo Map AI moderation pipeline">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F0F0F"/>
+      <stop offset="100%" stop-color="#1A1A1A"/>
+    </linearGradient>
+    <radialGradient id="pinGlow">
+      <stop offset="0%" stop-color="#7C3AED" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#7C3AED" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="glowF" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="4"/>
+      <feMerge>
+        <feMergeNode/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="800" height="500" fill="url(#bg2)"/>
+
+  <!-- map grid -->
+  <g opacity="0.15" stroke="#7C3AED">
+    <path d="M 0 100 Q 200 60 400 110 T 800 90" fill="none" stroke-width="1"/>
+    <path d="M 0 200 Q 200 170 400 210 T 800 195" fill="none" stroke-width="1"/>
+    <path d="M 0 300 Q 200 270 400 310 T 800 295" fill="none" stroke-width="1"/>
+    <path d="M 0 400 Q 200 370 400 410 T 800 395" fill="none" stroke-width="1"/>
+    <line x1="100" y1="0" x2="120" y2="500" stroke-width="1"/>
+    <line x1="300" y1="0" x2="280" y2="500" stroke-width="1"/>
+    <line x1="500" y1="0" x2="520" y2="500" stroke-width="1"/>
+    <line x1="700" y1="0" x2="680" y2="500" stroke-width="1"/>
+  </g>
+
+  <!-- title -->
+  <text x="400" y="60" text-anchor="middle" font-family="Syne, ui-sans-serif" font-size="22" font-weight="800" fill="#FFFFFF">Pre-Publication Moderation</text>
+  <text x="400" y="84" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#888888" letter-spacing="3">CLASSIFY · GATE · APPEAL · RETRAIN</text>
+
+  <!-- valid pins -->
+  <g filter="url(#glowF)">
+    <circle cx="180" cy="200" r="22" fill="url(#pinGlow)"/>
+    <circle cx="180" cy="200" r="7" fill="#7C3AED"/>
+    <circle cx="180" cy="200" r="2" fill="#FFFFFF"/>
+
+    <circle cx="280" cy="280" r="22" fill="url(#pinGlow)"/>
+    <circle cx="280" cy="280" r="7" fill="#7C3AED"/>
+    <circle cx="280" cy="280" r="2" fill="#FFFFFF"/>
+
+    <circle cx="220" cy="350" r="22" fill="url(#pinGlow)"/>
+    <circle cx="220" cy="350" r="7" fill="#7C3AED"/>
+    <circle cx="220" cy="350" r="2" fill="#FFFFFF"/>
+
+    <circle cx="120" cy="300" r="22" fill="url(#pinGlow)"/>
+    <circle cx="120" cy="300" r="7" fill="#7C3AED"/>
+    <circle cx="120" cy="300" r="2" fill="#FFFFFF"/>
+  </g>
+
+  <!-- blocked pin -->
+  <g opacity="0.45">
+    <circle cx="350" cy="200" r="18" fill="none" stroke="#444" stroke-width="1.5" stroke-dasharray="3 3"/>
+    <line x1="338" y1="188" x2="362" y2="212" stroke="#666" stroke-width="1.5"/>
+    <line x1="362" y1="188" x2="338" y2="212" stroke="#666" stroke-width="1.5"/>
+  </g>
+
+  <!-- gate node -->
+  <g filter="url(#glowF)">
+    <rect x="450" y="160" width="280" height="180" rx="14" fill="#1A1A1A" stroke="#7C3AED" stroke-width="1.5"/>
+    <text x="590" y="200" text-anchor="middle" font-family="Syne, ui-sans-serif" font-size="16" font-weight="700" fill="#FFFFFF">AI Classification Gate</text>
+
+    <line x1="470" y1="220" x2="710" y2="220" stroke="#2A2A2A"/>
+
+    <text x="470" y="248" font-family="ui-monospace, monospace" font-size="11" fill="#C4B5FD">→ activity intent</text>
+    <text x="710" y="248" text-anchor="end" font-family="ui-monospace, monospace" font-size="11" fill="#7C3AED">PASS</text>
+
+    <text x="470" y="272" font-family="ui-monospace, monospace" font-size="11" fill="#888888">→ personal-ad pattern</text>
+    <text x="710" y="272" text-anchor="end" font-family="ui-monospace, monospace" font-size="11" fill="#888888">BLOCK</text>
+
+    <text x="470" y="296" font-family="ui-monospace, monospace" font-size="11" fill="#C4B5FD">→ confidence ≥ τ</text>
+    <text x="710" y="296" text-anchor="end" font-family="ui-monospace, monospace" font-size="11" fill="#7C3AED">PUBLISH</text>
+
+    <text x="470" y="320" font-family="ui-monospace, monospace" font-size="11" fill="#888888">→ appeal accepted</text>
+    <text x="710" y="320" text-anchor="end" font-family="ui-monospace, monospace" font-size="11" fill="#C4B5FD">RETRAIN</text>
+  </g>
+
+  <!-- bottom note -->
+  <text x="400" y="430" text-anchor="middle" font-family="Syne, ui-sans-serif" font-size="14" font-weight="600" fill="#FFFFFF">Bad posts blocked at the gate. Trust restored.</text>
+</svg>
